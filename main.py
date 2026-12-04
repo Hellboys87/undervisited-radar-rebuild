@@ -12,7 +12,14 @@ trend quality, staying power (favorites share, session length) and
 headroom to 100k. A platform-drift statistic from the established games
 classifies the week: dying weeks answer empty, and the pick cap grows
 with the drift band. Only games whose model probability clears a fixed
-threshold are picked.
+threshold are picked (a lower threshold in quiet weeks, where the fitted
+model is systematically under-confident). Picks are ordered by the model
+logit plus a headroom recalibration term: leave-one-snapshot-out
+cross-validation on the practice snapshots showed the fitted weights
+under-use headroom (recent level versus the daily rate still needed to
+reach 100k), and adding half the raw headroom to the ranking logit
+improved every held-out fold's ordering without changing any fold's
+gate decisions adversely.
 
 Python 3.13, standard library only, deterministic, no network.
 """
@@ -111,12 +118,18 @@ STDS = [
 
 # --- decision policy (tuned by leave-one-snapshot-out cross-validation) ---
 DIE_CUT = 0.80      # below this platform drift: answer empty
-QUIET_CUT = 0.95    # drift below this: quiet week, cap 2 picks
+QUIET_CUT = 0.95    # drift below this: quiet week, looser gate below
 VIRAL_CUT = 1.30    # drift at/above this: viral week, cap 10 picks
-CAP_QUIET = 2
+CAP_QUIET = 6
 CAP_NORMAL = 8
 CAP_VIRAL = 10
 THRESHOLD = 0.25    # minimum model probability for a pick
+THRESHOLD_QUIET = 0.15  # quiet weeks: the model runs under-confident, so
+# a lower gate plus the larger cap lets genuinely rising games surface
+HEADROOM_BOOST = 0.5    # ranking-logit bonus per unit of raw headroom
+# (feature 13); selected by LOSO over {0, 0.2, ..., 0.8} -- every fold
+# chose 0.5-0.6 and no held-out fold scored worse than the unboosted
+# ranking, while several scored clearly better
 
 
 def game_features(game):
@@ -219,12 +232,27 @@ def game_features(game):
     ]
 
 
-def probability(feats):
+def logit(feats):
     s = BIAS
     for j in range(1, len(WEIGHTS)):
         s += WEIGHTS[j] * (feats[j] - MEANS[j]) / STDS[j]
-    s = max(-30.0, min(30.0, s))
-    return 1.0 / (1.0 + math.exp(-s))
+    return max(-30.0, min(30.0, s))
+
+
+def probability(feats):
+    return 1.0 / (1.0 + math.exp(-logit(feats)))
+
+
+def rank_key(feats):
+    """Ordering score: model logit recalibrated with a headroom term.
+
+    feats[13] is headroom -- log(recent level / daily rate still needed
+    to reach 100,000 visits). The offline fit nearly ignores it, but a
+    game already close to the required daily rate needs far less future
+    growth than one at the same model probability with a wide gap, and
+    LOSO cross-validation favoured ranking the close-gap games first.
+    """
+    return logit(feats) + HEADROOM_BOOST * feats[13]
 
 
 def platform_drift(games):
@@ -249,16 +277,19 @@ def rank_games(snapshot):
         return []
     if drift < QUIET_CUT:
         cap = CAP_QUIET
+        threshold = THRESHOLD_QUIET
     elif drift < VIRAL_CUT:
         cap = CAP_NORMAL
+        threshold = THRESHOLD
     else:
         cap = CAP_VIRAL
+        threshold = THRESHOLD
     scored = []
     for g in games:
         if g.get("visits", 0) < 25000:
-            p = probability(game_features(g))
-            if p >= THRESHOLD:
-                scored.append((g["id"], p))
+            feats = game_features(g)
+            if probability(feats) >= threshold:
+                scored.append((g["id"], rank_key(feats)))
     scored.sort(key=lambda t: (-t[1], t[0]))
     return [gid for gid, _ in scored[:cap]]
 
